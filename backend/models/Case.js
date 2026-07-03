@@ -18,6 +18,11 @@ const CaseSchema = new mongoose.Schema({
     priorReports: { type: String }
   },
   status: { type: String, enum: ['Collecting', 'Synthesized', 'Finalized', 'Under Review'], default: 'Collecting' },
+  locations: [{
+    name:    { type: String, required: true },
+    address: { type: String, required: true },
+    notes:   { type: String }
+  }],
   placements: [{
     floatingKey:     { type: String },
     insertAfterDate: { type: String },

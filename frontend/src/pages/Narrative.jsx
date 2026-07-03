@@ -210,6 +210,16 @@ export default function Narrative() {
               <button className="text-[11px] px-3 py-1 rounded bg-white text-slate font-semibold shadow-sm">
                 Narrative
               </button>
+              <button
+                onClick={() => navigate(`/case/${encodeURIComponent(id)}/entities`)}
+                className="text-[11px] px-3 py-1 rounded text-muted hover:text-slate font-medium transition-colors">
+                Entities & Mindmap
+              </button>
+              <button
+                onClick={() => navigate(`/case/${encodeURIComponent(id)}/fact-check`)}
+                className="text-[11px] px-3 py-1 rounded text-muted hover:text-slate font-medium transition-colors">
+                Fact Checker
+              </button>
             </div>
           </div>
           <div className="flex items-center gap-2">

@@ -1,524 +1,558 @@
-  const express = require('express');
-  const router = express.Router({ mergeParams: true });
-  const Session = require('../models/Session');
-  const Case = require('../models/Case');
-  const { decrypt } = require('../utils/encryption');
-  const OpenAI = require('openai').default;
-  const crypto = require('crypto');
+const express = require('express');
+const router = express.Router({ mergeParams: true });
+const Session = require('../models/Session');
+const Case = require('../models/Case');
+const Entity = require('../models/Entity');
+const { decrypt } = require('../utils/encryption');
+const OpenAI = require('openai').default;
+const crypto = require('crypto');
+const { GoogleGenerativeAI } = require('@google/generative-ai');
 
-  // Simple in-memory cache for Groq responses
-  // Key: md5 hash of depositsPayload + baseLayer
-  // Value: The full timeline/forensic structured response
-  const serverCache = new Map();
+const serverCache = new Map();
+const GROQ_MODEL = 'llama-3.3-70b-versatile';
 
-  // ──────────────────────────────────────────────
-  //  Prama Narrative Architect – Compact System Instruction
-  // ──────────────────────────────────────────────
-  const SYSTEM_INSTRUCTION = `You are a Forensic Legal AI and Expert Translator. You transform fragmented, multilingual memory deposits into a structured, English-only legal chronology.
+// Helper to extract JSON from LLM responses (handles markdown and deepseek <think> tags)
+function extractJSON(raw) {
+  let cleaned = raw;
+  // Remove <think>...</think> blocks if present
+  cleaned = cleaned.replace(/<think>[\s\S]*?<\/think>/g, '');
+  // Extract JSON from code blocks
+  cleaned = cleaned.replace(/```json[\s\S]*?```/g, m => m.replace(/```json|```/g, ''))
+                   .replace(/```[\s\S]*?```/g,    m => m.replace(/```/g, ''))
+                   .trim();
 
-### PRIMARY DIRECTIVE:
-For every memory deposit provided, you MUST perform two simultaneous actions:
-1. TRANSLATION: If the text is in Hindi, Hinglish, or any other language, translate it into clear, formal English. You MUST retain the first-person ("I") perspective.
-2. CHRONOLOGY: Use the "Base Layer" anchors to calculate the exact YYYY-MM-DD date.
+  const jsonStart = cleaned.indexOf('{');
+  const jsonEnd   = cleaned.lastIndexOf('}');
+  if (jsonStart === -1 || jsonEnd === -1) {
+    throw new Error(`No JSON object found in model response. Raw preview: ${raw.slice(0, 300)}`);
+  }
+  return cleaned.slice(jsonStart, jsonEnd + 1);
+}
 
-### THE TRANSLATION PROTOCOL:
-- FIELD "english": This field MUST be 100% English. No Hindi script allowed. 
-- Example (Hindi): "gaadi se utri tab tk subah ho chuki thi" -> "By the time I got out of the car, it was already morning."
-- Example (English): "I saw him" -> "I saw him."
+// ──────────────────────────────────────────────
+// Pass 1: Translation & Normalization
+// ──────────────────────────────────────────────
+const PASS1_SYSTEM = `You are a legal translator. Translate any non-English text to formal English. Preserve the first-person ("I") perspective.
+If it is already in English, return it exactly as is (fixing only obvious typos).
+Return ONLY a JSON object mapping the input deposit IDs to their English translation.
+Format: { "translations": { "depositId1": "Translated text", "depositId2": "Translated text" } }`;
 
-### THE TEMPORAL LOGIC PROTOCOL:
-- Use the "Base Layer" provided in the User Message as your calendar skeleton.
-- "Diwali (Nov 1, 2025)" + "two days after" = "2025-11-03".
-- "New Year's Eve" = Dec 31. "New Year's morning" = Jan 01 (next year).
-- If "Known Window" is 2026 and text says "Valentine's Day", date is "2026-02-14".
-- "PRECISION" RULES:
-    - "Exact": Specific date found.
-    - "Approximate": Only month/season/vague time (e.g., "In the summer").
-    - "Relative": Anchored to a holiday/event but exact day is a guess.
-    - "None": No time markers at all (date = null).
+// ──────────────────────────────────────────────
+// Pass 2: Temporal Anchoring & NER
+// ──────────────────────────────────────────────
+const PASS2_SYSTEM = `You are a forensic legal AI. Your task is to anchor a set of memory deposits onto a timeline and extract named entities.
+Use the Base Layer constraints to calculate exact YYYY-MM-DD dates if possible.
 
-### OUTPUT RULES:
-- Output ONLY a raw JSON object. 
-- No conversation, no markdown backticks, no "Here is your JSON".
-- Ensure every "id" from the input is accounted for.
+"PRECISION" RULES:
+- "Exact": Specific date calculated.
+- "Approximate": Only month/season/vague time.
+- "Relative": Anchored to a holiday/event but exact day is a guess.
+- "None": No time markers at all (date = null).
 
-### FORMAT:
+SPATIAL/LOCATION RESOLUTION:
+You are provided with a Key Locations Registry mapping colloquial names (e.g., "my house", "the office") to physical addresses.
+When testimonies refer to these colloquial location names, resolve them in the "event_summary" using the format: "Shorthand Name (Physical Address)". For example, "at my house (123 Kochi Road)".
+
+ENTITY EXTRACTION:
+Extract characters/people mentioned. Infer their roles: 'Suspect', 'Victim', 'Witness', 'Accused', 'Informant', 'Unknown'.
+
+Return ONLY a JSON object:
 {
-  "deposits": [
+  "events": [
     {
-      "id": "original_id",
-      "english": "Translated English Text",
+      "id": "original_deposit_id",
       "date": "YYYY-MM-DD or null",
       "precision": "Exact|Approximate|Relative|None",
-      "tag": "original_tag"
+      "event_summary": "One sentence summary of what happened, incorporating resolved location names if applicable",
+      "entities": [
+        { "name": "Name", "role": "Role" }
+      ]
     }
   ]
 }`;
 
-  // ──────────────────────────────────────────────
-  //  Robust JSON extractor
-  // ──────────────────────────────────────────────
-  function extractJSON(raw) {
-    let cleaned = raw
-      .replace(/```json[\s\S]*?```/g, m => m.replace(/```json|```/g, ''))
-      .replace(/```[\s\S]*?```/g,    m => m.replace(/```/g, ''))
-      .trim();
+// ──────────────────────────────────────────────
+// Pass 3: Loophole Detection
+// ──────────────────────────────────────────────
+const PASS3_SYSTEM = `You are an expert defense attorney analyzing a chronological timeline for loopholes, contradictions, impossibilities, and temporal gaps.
+Analyze the sorted timeline events.
+Look for:
+- Contradiction: Two events claim mutually exclusive facts about the same incident.
+- Impossibility: Events happen in a physically impossible sequence or time frame.
+- Timeline Gap: A critical period of time is completely missing from the narrative.
 
-    const jsonStart = cleaned.indexOf('{');
-    const jsonEnd   = cleaned.lastIndexOf('}');
-    if (jsonStart === -1 || jsonEnd === -1) {
-      throw new Error(`No JSON object found in model response. Raw preview: ${raw.slice(0, 300)}`);
+Return ONLY a JSON object:
+{
+  "loopholes": [
+    {
+      "type": "Contradiction|Impossibility|Timeline Gap",
+      "severity": "High|Medium|Low",
+      "description": "Clear explanation of the loophole",
+      "involved_deposit_ids": ["id1", "id2"],
+      "recommendation": "How the lawyer should investigate this"
     }
-    return cleaned.slice(jsonStart, jsonEnd + 1);
-  }
+  ]
+}`;
 
-  // ──────────────────────────────────────────────
-  //  POST /api/cases/:caseId/stitch/generate
-  // ──────────────────────────────────────────────
-  router.post('/generate', async (req, res) => {
-    try {
-      const caseId = decodeURIComponent(req.params.caseId);
-      console.log('[STITCH] 1. Request received for:', caseId);
-      console.log('[STITCH] GROQ_API_KEY present:', !!process.env.GROQ_API_KEY);
+router.post('/generate', async (req, res) => {
+  try {
+    const caseId = decodeURIComponent(req.params.caseId);
+    if (!process.env.GROQ_API_KEY) {
+      return res.status(500).json({ error: 'GROQ_API_KEY is missing.' });
+    }
 
-      if (!process.env.GROQ_API_KEY) {
-        return res.status(500).json({ error: 'GROQ_API_KEY is missing.' });
-      }
+    const caseData = await Case.findOne({ caseId });
+    if (!caseData) return res.status(404).json({ error: 'Case not found' });
 
-      // 1. Fetch Case
-      console.log('[STITCH] 2. Fetching case from MongoDB...');
-      const caseData = await Case.findOne({ caseId });
-      if (!caseData) {
-        return res.status(404).json({ error: `Case not found: "${caseId}"` });
-      }
-      console.log('[STITCH] 3. Case found:', caseData.clientName);
+    const workspaceId = req.workspaceId;
 
-      const baseLayer = {
-        startDate:            caseData.baseLayer?.startDate            || null,
-        endDate:              caseData.baseLayer?.endDate              || null,
-        location:             caseData.baseLayer?.location             || null,
-        jurisdiction:         caseData.baseLayer?.jurisdiction         || null,
-        knownWindow:          caseData.baseLayer?.knownWindow          || null,
-        anchorDays:           caseData.baseLayer?.anchorDays           || null,
-        environmentalContext: caseData.baseLayer?.environmentalContext || null,
-      };
+    const baseLayer = {
+      startDate: caseData.baseLayer?.startDate || null,
+      endDate: caseData.baseLayer?.endDate || null,
+      location: caseData.baseLayer?.location || null,
+      jurisdiction: caseData.baseLayer?.jurisdiction || null,
+      knownWindow: caseData.baseLayer?.knownWindow || null,
+      anchorDays: caseData.baseLayer?.anchorDays || null,
+      environmentalContext: caseData.baseLayer?.environmentalContext || null,
+    };
 
-      // 2. Fetch & decrypt deposits
-      console.log('[STITCH] 4. Fetching sessions...');
-      const sessions = await Session.find({ caseId }).sort({ timestamp: 1 });
-      console.log('[STITCH] 5. Sessions found:', sessions.length);
-      if (!sessions || sessions.length === 0) {
-        return res.status(400).json({ error: 'No sessions found to stitch. Please record deposits first.' });
-      }
+    const sessions = await Session.find(workspaceId ? { caseId, workspaceId } : { caseId }).sort({ timestamp: 1 });
+    if (!sessions || sessions.length === 0) {
+      return res.status(400).json({ error: 'No sessions found to stitch.' });
+    }
 
-      const memoryDeposits = [];
-      let decryptionFailures = 0;
+    const memoryDeposits = [];
+    let decryptionFailures = 0;
 
-      sessions.forEach((s, sIdx) => {
-        s.deposits.forEach(d => {
-          try {
-            const decryptedContent = decrypt(d.content);
-            memoryDeposits.push({
-              depositId:    d._id.toString(),
-              sessionIndex: sIdx + 1,
-              sensoryTag:   d.sensoryTag,
-              timestamp:    d.addedAt ? d.addedAt.toISOString() : null,
-              content:      decryptedContent,
-              attachments:  d.attachments || [],
-            });
-          } catch (e) {
-            decryptionFailures++;
-            console.error(`[STITCH] Decryption failed for deposit ${d._id}:`, e.message);
-          }
-        });
+    sessions.forEach((s, sIdx) => {
+      s.deposits.forEach(d => {
+        try {
+          const decryptedContent = decrypt(d.content);
+          memoryDeposits.push({
+            depositId: d.depositId || d._id.toString(),
+            sessionIndex: sIdx + 1,
+            sensoryTag: d.sensoryTag,
+            timestamp: d.addedAt ? d.addedAt.toISOString() : null,
+            content: decryptedContent,
+            attachments: d.attachments || [],
+          });
+        } catch (e) {
+          decryptionFailures++;
+        }
       });
-      console.log('[STITCH] 6. Deposits decrypted:', memoryDeposits.length, '| Failures:', decryptionFailures);
+    });
 
-      if (memoryDeposits.length === 0) {
-        return res.status(500).json({
-          error: 'All deposits failed to decrypt.',
-          details: `ENCRYPTION_KEY in your .env may have changed since deposits were saved. ${decryptionFailures} deposit(s) affected.`,
-        });
-      }
+    if (memoryDeposits.length === 0) {
+      return res.status(500).json({ error: 'All deposits failed to decrypt.' });
+    }
 
-      const currentDate = new Date().toLocaleDateString('en-GB', {
-        weekday: 'long', day: 'numeric', month: 'long', year: 'numeric'
+    const depositsPayload = memoryDeposits.map(d => ({
+      id: d.depositId,
+      text: d.content,
+    }));
+
+    const cacheKey = crypto.createHash('md5').update(JSON.stringify({ baseLayer, depositsPayload })).digest('hex');
+    const force = req.query.force === 'true';
+
+    if (!force && serverCache.has(cacheKey)) {
+      const cached = serverCache.get(cacheKey);
+      return res.json({
+        ...cached,
+        meta: {
+          caseId,
+          clientName: caseData.clientName,
+          hearingDate: caseData.hearingDate,
+          totalDeposits: memoryDeposits.length,
+          placements: caseData.placements || [],
+          baseLayer: baseLayer,
+          locations: caseData.locations || [],
+        }
       });
+    }
 
-      const depositsPayload = memoryDeposits.map(d => ({
-        id:   d.depositId,
-        tag:  d.sensoryTag,
-        ts:   d.timestamp,
-        text: d.content,
-      }));
+    const groq = new OpenAI({
+      apiKey: process.env.GROQ_API_KEY,
+      baseURL: 'https://api.groq.com/openai/v1',
+      timeout: 30000 // 30 seconds timeout to prevent long hangs
+    });
 
-      const currentPayloadString = JSON.stringify({ baseLayer, depositsPayload });
-      const cacheKey = crypto.createHash('md5').update(currentPayloadString).digest('hex');
-
-      const force = req.query.force === 'true';
-
-      if (!force && serverCache.has(cacheKey)) {
-        console.log('⚡ Using server-side cache for Groq (Deposits unchanged)');
-        const cachedResponse = serverCache.get(cacheKey);
-        return res.json({
-          ...cachedResponse,
-          meta: {
-            caseId,
-            clientName:    caseData.clientName,
-            hearingDate:   caseData.hearingDate,
-            totalDeposits: memoryDeposits.length,
-            placements:    caseData.placements || [],
-            baseLayer:     baseLayer,
-          }
-        });
-      }
-
-      // Build a simpler user message — just deposits + base layer, no complex instructions
-      const userMessage = `TODAY'S DATE: ${currentDate}
-
-  Base Layer (use these to calculate dates):
-  ${JSON.stringify(baseLayer, null, 1)}
-
-  Memory Deposits (process each one individually):
-  ${JSON.stringify(depositsPayload, null, 1)}
-
-  Return ONE entry per deposit in the "deposits" array. Translate Hindi to English. Calculate dates using the Base Layer.`;
-
-      // 4. Call Groq API via OpenAI-compatible client
-      const groq = new OpenAI({
-        apiKey:  process.env.GROQ_API_KEY,
-        baseURL: 'https://api.groq.com/openai/v1',
-      });
-
-      let completion;
+    // ──────────────────────────────────────────────
+    // EXECUTE PASS 1: Translation (Skip if already all English/ASCII)
+    // ──────────────────────────────────────────────
+    console.log('[STITCH] Checking if Translation Pass can be skipped...');
+    const isAllEnglish = depositsPayload.every(d => /^[\x20-\x7E\s]*$/.test(d.text));
+    
+    let pass1Result;
+    if (isAllEnglish) {
+      console.log('[STITCH] All deposits are ASCII/English. Skipping Pass 1 Translation.');
+      pass1Result = { translations: {} };
+      depositsPayload.forEach(d => pass1Result.translations[d.id] = d.text);
+    } else {
+      console.log('[STITCH] Non-ASCII characters detected. Running Pass 1: Translation...');
       try {
-        console.log('📤 Calling Groq API (llama-3.1-8b-instant)...');
-        completion = await groq.chat.completions.create({
-          model: 'llama-3.1-8b-instant',
+        const p1Msg = `Deposits to translate:\n${JSON.stringify(depositsPayload, null, 2)}`;
+        const p1Comp = await groq.chat.completions.create({
+          model: GROQ_MODEL,
           temperature: 0,
-          seed: 42,
-          max_tokens: 3500,
           messages: [
-            { role: 'system', content: SYSTEM_INSTRUCTION },
-            { role: 'user',   content: userMessage },
-          ],
+            { role: 'system', content: PASS1_SYSTEM },
+            { role: 'user', content: p1Msg }
+          ]
         });
-        const finishReason = completion.choices?.[0]?.finish_reason;
-        console.log(`✅ Groq API call succeeded (finish_reason: ${finishReason})`);
-        if (finishReason === 'length') {
-          console.warn('⚠️  Response was TRUNCATED at token limit.');
-        }
-      } catch (apiErr) {
-        console.error('❌ Groq API Error:', apiErr.message);
-
-        if (apiErr.status === 429) {
-          return res.status(429).json({
-            error: 'Groq Rate Limit',
-            details: 'Too many requests. Groq free tier allows 30 req/min — please wait a moment and try again.',
-            code: 'RATE_LIMITED',
-          });
-        }
-        if (apiErr.status === 401 || apiErr.status === 403) {
-          return res.status(401).json({
-            error: 'Groq Authentication Failed',
-            details: 'Your GROQ_API_KEY is invalid. Get a free key at https://console.groq.com/keys',
-            code: 'AUTH_FAILED',
-          });
-        }
-        return res.status(500).json({
-          error: 'Groq API call failed',
-          details: apiErr.message,
-          code: apiErr.code,
-        });
+        pass1Result = JSON.parse(extractJSON(p1Comp.choices[0].message.content));
+      } catch (err) {
+        console.error('Pass 1 Failed (falling back to original text):', err);
+        pass1Result = { translations: {} };
+        depositsPayload.forEach(d => pass1Result.translations[d.id] = d.text);
       }
+    }
 
-      const responseText = completion.choices?.[0]?.message?.content;
-      if (!responseText) {
-        return res.status(500).json({ error: 'Groq returned an empty response.' });
-      }
+    // Attach translations to deposits
+    const translatedDeposits = depositsPayload.map(d => ({
+      id: d.id,
+      text: pass1Result.translations[d.id] || d.text
+    }));
 
-      console.log('Groq response received.');
-      let aiResult;
-      try {
-        const jsonString = extractJSON(responseText);
-        aiResult = JSON.parse(jsonString);
-      } catch (parseErr) {
-        console.error('Failed to parse Groq response as JSON:', parseErr.message);
-        console.error('Raw response preview:', responseText.slice(0, 500));
-        return res.status(500).json({
-          error:      'Groq API returned an unparseable response.',
-          details:    parseErr.message,
-          rawPreview: responseText.slice(0, 300),
-        });
-      }
+    // ──────────────────────────────────────────────
+    // EXECUTE PASS 2: Temporal Anchoring & NER
+    // ──────────────────────────────────────────────
+    console.log('[STITCH] Running Pass 2: Anchoring & NER...');
+    let pass2Result;
+    try {
+      const currentDate = new Date().toLocaleDateString('en-GB', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' });
+      const p2Msg = `TODAY'S DATE: ${currentDate}
+Base Layer constraints:
+${JSON.stringify(baseLayer, null, 2)}
 
-      if (aiResult.error) {
-        return res.status(422).json({ error: aiResult.error });
-      }
+Key Locations Registry:
+${JSON.stringify(caseData.locations || [], null, 2)}
 
-      // ═══════════════════════════════════════════════════════════════
-      //  SERVER-SIDE POST-PROCESSING (deterministic — no LLM guessing)
-      // ═══════════════════════════════════════════════════════════════
-      const aiDeposits = aiResult.deposits || [];
-      console.log(`[STITCH] AI returned ${aiDeposits.length} processed deposits.`);
-
-      // Step A: Build a lookup from deposit id → AI result
-      const aiLookup = {};
-      aiDeposits.forEach(d => { aiLookup[d.id] = d; });
-
-      // Step B: For any deposit the AI missed, create a fallback using the raw text
-      memoryDeposits.forEach(d => {
-        if (!aiLookup[d.depositId]) {
-          console.warn(`[STITCH] AI missed deposit ${d.depositId}, using raw text.`);
-          aiLookup[d.depositId] = {
-            id: d.depositId,
-            english: d.content,
-            date: null,
-            precision: 'None',
-            tag: d.sensoryTag,
-          };
-        }
+Translated Deposits:
+${JSON.stringify(translatedDeposits, null, 2)}`;
+      
+      const p2Comp = await groq.chat.completions.create({
+        model: GROQ_MODEL,
+        temperature: 0,
+        messages: [
+          { role: 'system', content: PASS2_SYSTEM },
+          { role: 'user', content: p2Msg }
+        ]
       });
+      pass2Result = JSON.parse(extractJSON(p2Comp.choices[0].message.content));
+    } catch (err) {
+      console.error('Pass 2 Failed:', err);
+      return res.status(500).json({ error: 'AI processing failed during Pass 2 (Anchoring & NER)', details: err.message });
+    }
 
-      // Step C: Conflict Detection
-      // Find deposits that talk about the same incident but give different dates.
-      // We detect this by checking if any deposit explicitly references/corrects another.
-      // Simple heuristic: look for keywords like "actually", "not New Year", etc. that
-      // reference the same incident as an earlier deposit with a different date.
-      const forensicAlerts = [];
-      const conflictGroups = new Map(); // dateKey → [depositIds]
+    const aiEvents = pass2Result.events || [];
 
-      // Gather all dated deposits and group by rough similarity
-      const datedDeposits = memoryDeposits
-        .map(d => ({ ...d, ai: aiLookup[d.depositId] }))
-        .filter(d => d.ai.date);
-
-      // Check for vase/incident-style conflicts: if deposit text mentions correcting a date
-      memoryDeposits.forEach(d => {
-        const text = (d.content || '').toLowerCase();
-        const ai = aiLookup[d.depositId];
-        // If a deposit contains corrective language ("actually", "not new year", "I think it was")
-        // AND references an incident that another deposit also describes
-        if ((text.includes('actually') || text.includes('not new year') || text.includes('i think it was')) && ai.date) {
-          // Find other deposits that might describe the same incident
-          memoryDeposits.forEach(other => {
-            if (other.depositId === d.depositId) return;
-            const otherAi = aiLookup[other.depositId];
-            const otherText = (other.content || '').toLowerCase();
-            // Check if they share incident keywords (vase, broke, threw, shattered, etc.)
-            const sharedKeywords = ['vase', 'threw', 'shattered', 'broke', 'incident', 'glass'];
-            const thisHas = sharedKeywords.some(k => text.includes(k));
-            const otherHas = sharedKeywords.some(k => otherText.includes(k));
-            if (thisHas && otherHas && otherAi.date && otherAi.date !== ai.date) {
-              // CONFLICT FOUND
-              const groupKey = sharedKeywords.filter(k => text.includes(k) && otherText.includes(k)).join('+');
-              if (!conflictGroups.has(groupKey)) conflictGroups.set(groupKey, new Set());
-              conflictGroups.get(groupKey).add(d.depositId);
-              conflictGroups.get(groupKey).add(other.depositId);
+    // Auto-create / Link Entities
+    console.log('[STITCH] Processing Extracted Entities...');
+    const allExtractedEntities = [];
+    aiEvents.forEach(ev => {
+      if (ev.entities && Array.isArray(ev.entities)) {
+        ev.entities.forEach(ent => {
+          allExtractedEntities.push({
+            name: ent.name,
+            role: ent.role,
+            linkedEvent: {
+              eventDate: ev.date,
+              eventSummary: ev.event_summary,
+              depositIds: [ev.id],
+              relationship: 'mentioned'
             }
           });
-        }
-      });
-
-      // Build a set of all conflicting deposit IDs
-      const conflictingDepositIds = new Set();
-      conflictGroups.forEach((ids, key) => {
-        ids.forEach(id => conflictingDepositIds.add(id));
-        const depositTexts = [...ids].map(id => {
-          const ai = aiLookup[id];
-          return `Deposit says "${ai.english?.slice(0, 60)}..." (date: ${ai.date})`;
         });
-        forensicAlerts.push({
-          type: 'Contradiction',
-          description: `Conflicting dates for the same incident: ${depositTexts.join(' vs. ')}`,
+      }
+    });
+
+    for (const ext of allExtractedEntities) {
+      if (!ext.name || ext.name.toLowerCase() === 'unknown') continue;
+      
+      const query = { caseId, name: { $regex: new RegExp('^' + ext.name + '$', 'i') } };
+      if (workspaceId) query.workspaceId = workspaceId;
+
+      let existing = await Entity.findOne(query);
+      if (!existing) {
+        existing = new Entity({
+          caseId,
+          workspaceId,
+          name: ext.name,
+          role: ext.role || 'Unknown',
+          metadata: { firstMentioned: Date.now(), mentionCount: 1 }
         });
-      });
-
-      // Step D: Build the timeline
-      const timeline = [];
-
-      memoryDeposits.forEach(d => {
-        const ai = aiLookup[d.depositId];
-        const isConflict = conflictingDepositIds.has(d.depositId);
-        const hasDate = ai.date && ai.date !== 'null' && ai.precision !== 'None';
-
-        if (hasDate) {
-          // ANCHORED event (or CONFLICT event that still has a date)
-          timeline.push({
-            date:           ai.date,
-            timePrecision:  isConflict ? 'Clarification Needed' : ai.precision,
-            event:          ai.english || d.content,
-            sourceIds:      [d.depositId],
-            sensoryContext: [d.sensoryTag],
-            isConflict:     isConflict,
-            conflictDetails: isConflict ? `This deposit conflicts with another deposit about the same incident. Check Forensic Alerts.` : null,
-            isFloating:     false,
-          });
-        } else {
-          // FLOATING — truly no date
-          timeline.push({
-            date:             'Unanchored',
-            timePrecision:    'Temporal Gap',
-            event:            ai.english || d.content,
-            sourceIds:        [d.depositId],
-            sensoryContext:   [d.sensoryTag],
-            reasonForGapping: ai.reasonForGapping || 'No temporal context found in deposit.',
-            isConflict:       false,
-            isFloating:       true,
-          });
-        }
-      });
-
-      // Step E: Sort anchored events chronologically
-      timeline.sort((a, b) => {
-        if (a.isFloating && !b.isFloating) return 1;
-        if (!a.isFloating && b.isFloating) return -1;
-        if (a.isFloating && b.isFloating) return 0;
-        return new Date(a.date) - new Date(b.date);
-      });
-
-      // Build depositIndex
-      const depositIndex = {};
-      memoryDeposits.forEach(d => {
-        depositIndex[d.depositId] = {
-          id:          d.depositId,
-          text:        d.content,
-          tag:         d.sensoryTag,
-          timestamp:   d.timestamp,
-          session:     d.sessionIndex,
-          attachments: d.attachments || [],
-        };
-      });
-
-      // Cache the response
-      serverCache.set(cacheKey, {
-        timeline,
-        forensicAlerts,
-        deposits: depositIndex,
-      });
-
-      console.log(`Stitch complete (Groq/Llama): ${timeline.length} events (${timeline.filter(e=>!e.isFloating).length} anchored, ${timeline.filter(e=>e.isFloating).length} floating, ${conflictingDepositIds.size} conflicts).`);
-
-      return res.json({
-        timeline,
-        forensicAlerts,
-        deposits: depositIndex,
-        meta: {
-          totalDeposits:      memoryDeposits.length,
-          decryptionFailures,
-          provider:    'Groq — Llama 3.1 8B Instant',
-          clientName:  caseData.clientName  || null,
-          hearingDate: caseData.hearingDate  || null,
-          placements:  caseData.placements   || [],
-          baseLayer:   baseLayer,
-        },
-      });
-
-    } catch (err) {
-      console.error('Unhandled stitching error:', err);
-      return res.status(500).json({ error: 'Failed to generate narrative.', details: err.message });
+      } else {
+        existing.metadata.mentionCount += 1;
+      }
+      
+      // Add linked event if not present
+      const alreadyLinked = existing.linked_events.some(le => le.eventSummary === ext.linkedEvent.eventSummary);
+      if (!alreadyLinked) {
+        existing.linked_events.push(ext.linkedEvent);
+      }
+      await existing.save();
     }
-  });
 
-  // ──────────────────────────────────────────────
-  //  POST /api/cases/:caseId/stitch/narrative
-  //  Generates a flowing legal story from the lawyer's merged timeline
-  // ──────────────────────────────────────────────
-  const NARRATIVE_SYSTEM = `You are a senior legal writer specialising in victim statements and affidavits. You will receive a structured timeline of events from a legal case. Your task is to write a flowing, first-person-adjacent legal narrative that tells the full story of the case.
+    // Prepare chronological timeline
+    const aiLookup = {};
+    aiEvents.forEach(e => aiLookup[e.id] = e);
 
-  RULES:
-  1. Write in a formal, empathetic legal prose style — as if this will be read by a judge.
-  2. Connect events into paragraphs, preserving the exact words from the event descriptions. Do not hallucinate or infer new facts.
-  3. Where an event is marked [UNANCHORED] or [PLACED-UNVERIFIED], include it in the narrative but note it with: "(The exact timing of the following is unconfirmed)"
-  4. Where marked [CONFLICT], note: "(Conflicting accounts exist regarding the following)"
-  5. Where there is a [GAP] section, write: "The record is silent on this period. The following details could not be placed with certainty on the timeline: [list the floating events]"
-  6. Begin the narrative with: "STATEMENT OF FACTS" followed by a line break.
-  7. Write in flowing paragraphs — not bullet points. Each paragraph should cover a period or theme.
-  8. End with: "The foregoing constitutes the complete factual record as reconstructed from available evidence."
-  9. Return ONLY the narrative text. No JSON. No markdown headers. No formatting symbols.`;
+    const timeline = [];
+    memoryDeposits.forEach(d => {
+      const ai = aiLookup[d.depositId];
+      if (ai && ai.date && ai.date !== 'null' && ai.precision !== 'None') {
+        timeline.push({
+          date: ai.date,
+          timePrecision: ai.precision,
+          event: ai.event_summary || d.content,
+          sourceIds: [d.depositId],
+          sensoryContext: [d.sensoryTag],
+          isFloating: false
+        });
+      } else {
+        timeline.push({
+          date: 'Unanchored',
+          timePrecision: 'Temporal Gap',
+          event: ai ? ai.event_summary : d.content,
+          sourceIds: [d.depositId],
+          sensoryContext: [d.sensoryTag],
+          isFloating: true
+        });
+      }
+    });
 
-  router.post('/narrative', async (req, res) => {
+    timeline.sort((a, b) => {
+      if (a.isFloating && !b.isFloating) return 1;
+      if (!a.isFloating && b.isFloating) return -1;
+      if (a.isFloating && b.isFloating) return 0;
+      return new Date(a.date) - new Date(b.date);
+    });
+
+    // ──────────────────────────────────────────────
+    // EXECUTE PASS 3: Loophole Detection
+    // ──────────────────────────────────────────────
+    console.log('[STITCH] Running Pass 3: Loophole Detection...');
+    let loopholes = [];
     try {
-      const { mergedTimeline = [], unplacedFloating = [], clientName, hearingDate, baseLayer } = req.body;
-
-      if (!process.env.GROQ_API_KEY) {
-        return res.status(500).json({ error: 'GROQ_API_KEY is missing.' });
-      }
-      if (mergedTimeline.length === 0) {
-        return res.status(400).json({ error: 'No timeline events provided.' });
-      }
-
-      const groq = new OpenAI({
-        apiKey:  process.env.GROQ_API_KEY,
-        baseURL: 'https://api.groq.com/openai/v1',
+      const p3Msg = `Sorted Timeline:\n${JSON.stringify(timeline, null, 2)}`;
+      const p3Comp = await groq.chat.completions.create({
+        model: GROQ_MODEL,
+        temperature: 0.1,
+        messages: [
+          { role: 'system', content: PASS3_SYSTEM },
+          { role: 'user', content: p3Msg }
+        ]
       });
-
-      // Format timeline for the narrative prompt
-      const timelineText = mergedTimeline.map((ev, i) => {
-        const tag = ev.isConflict     ? '[CONFLICT]'
-                  : ev.isPlaced       ? '[PLACED-UNVERIFIED]'
-                  : '[ANCHORED]';
-        return `${i + 1}. ${tag} Date: ${ev.date} — ${ev.desc}`;
-      }).join('\n');
-
-      const gapText = unplacedFloating.length > 0
-        ? '\n\nUNANCHORED EVENTS (could not be placed in timeline):\n' +
-          unplacedFloating.map((ev, i) => `GAP ${i + 1}: ${ev.desc}`).join('\n')
-        : '';
-
-      const userMsg = `Case: ${clientName || 'Unknown Subject'}${hearingDate ? `\nHearing: ${new Date(hearingDate).toLocaleDateString('en-GB', { day: 'numeric', month: 'long', year: 'numeric' })}` : ''}
-
-  BASE LAYER CONTRAINTS (Case Skeleton):
-  ${JSON.stringify(baseLayer || {}, null, 1)}
-
-  MERGED TIMELINE:
-  ${timelineText}${gapText}
-
-  Write the full legal narrative now.`;
-
-      const callGroq = async (messages, maxTok) => {
-        return groq.chat.completions.create({
-          model: 'llama-3.1-8b-instant',
-          temperature: 0.3,
-          max_tokens: maxTok,
-          messages,
-        });
-      };
-
-      const messages = [
-        { role: 'system', content: NARRATIVE_SYSTEM },
-        { role: 'user',   content: userMsg },
-      ];
-
-      let completion = await callGroq(messages, 4096);
-      const finishReason = completion.choices?.[0]?.finish_reason;
-
-      // If truncated, retry with shorter input (keep only first 20 events)
-      if (finishReason === 'length' && mergedTimeline.length > 20) {
-        console.warn('⚠️  Narrative truncated — retrying with first 20 events');
-        const truncatedText = mergedTimeline.slice(0, 20).map((ev, i) => {
-          const tag = ev.isConflict ? '[CONFLICT]' : ev.isPlaced ? '[PLACED-UNVERIFIED]' : '[ANCHORED]';
-          return `${i + 1}. ${tag} Date: ${ev.date} — ${ev.desc}`;
-        }).join('\n') + '\n\n[Note: Timeline was abbreviated for length — full record has more events]';
-
-        const truncatedMsg = userMsg.replace(timelineText, truncatedText);
-        completion = await callGroq([
-          { role: 'system', content: NARRATIVE_SYSTEM },
-          { role: 'user',   content: truncatedMsg },
-        ], 4096);
-      }
-
-      const narrative = completion.choices?.[0]?.message?.content;
-      if (!narrative) return res.status(500).json({ error: 'Narrative generation returned empty response.' });
-
-      console.log(`✅ Narrative generated (${narrative.length} chars)`);
-      return res.json({ narrative, truncated: finishReason === 'length' });
-
+      const p3Res = JSON.parse(extractJSON(p3Comp.choices[0].message.content));
+      loopholes = p3Res.loopholes || [];
     } catch (err) {
-      console.error('Narrative generation error:', err);
-      if (err.status === 429) return res.status(429).json({ error: 'Rate limit — wait a moment and retry.', code: 'RATE_LIMITED' });
-      return res.status(500).json({ error: 'Narrative generation failed.', details: err.message });
+      console.error('Pass 3 Failed:', err);
+      // Non-fatal, just means no loopholes found
     }
-  });
 
-  module.exports = router;
+    // Merge loopholes into timeline (mark conflicting events)
+    const conflictingIds = new Set();
+    loopholes.forEach(l => {
+      if (l.type === 'Contradiction' && l.involved_deposit_ids) {
+        l.involved_deposit_ids.forEach(id => conflictingIds.add(id));
+      }
+    });
+
+    timeline.forEach(t => {
+      const hasConflict = t.sourceIds.some(id => conflictingIds.has(id));
+      if (hasConflict) {
+        t.isConflict = true;
+        t.conflictDetails = 'This event is involved in a contradiction. See loopholes.';
+      }
+    });
+
+    // Extract Entities for response
+    const dbEntities = await Entity.find(workspaceId ? { caseId, workspaceId } : { caseId });
+
+    // Build depositIndex
+    const depositIndex = {};
+    memoryDeposits.forEach(d => {
+      const eng = translatedDeposits.find(t => t.id === d.depositId)?.text || d.content;
+      depositIndex[d.depositId] = {
+        id: d.depositId,
+        text: d.content,
+        englishText: eng,
+        tag: d.sensoryTag,
+        timestamp: d.timestamp,
+        session: d.sessionIndex,
+        attachments: d.attachments || [],
+      };
+    });
+
+    const resultPayload = {
+      timeline,
+      loopholes,
+      entities: dbEntities,
+      forensicAlerts: loopholes.map(l => ({ type: l.type, description: l.description })), // Backwards compatibility for UI
+      deposits: depositIndex,
+    };
+
+    serverCache.set(cacheKey, resultPayload);
+
+    return res.json({
+      ...resultPayload,
+      meta: {
+        totalDeposits: memoryDeposits.length,
+        decryptionFailures,
+        provider: 'Groq — DeepSeek-R1',
+        clientName: caseData.clientName || null,
+        hearingDate: caseData.hearingDate || null,
+        placements: caseData.placements || [],
+        baseLayer: baseLayer,
+        locations: caseData.locations || [],
+      }
+    });
+
+  } catch (err) {
+    console.error('Unhandled stitching error:', err);
+    return res.status(500).json({ error: 'Failed to generate narrative.', details: err.message });
+  }
+});
+
+// Narrative Endpoint
+// We leave narrative generation similar to before, but upgrade the model to DeepSeek-R1
+router.post('/narrative', async (req, res) => {
+  try {
+    const { mergedTimeline = [], unplacedFloating = [], clientName, hearingDate, baseLayer } = req.body;
+    if (!process.env.GROQ_API_KEY) return res.status(500).json({ error: 'GROQ_API_KEY is missing.' });
+    if (mergedTimeline.length === 0) return res.status(400).json({ error: 'No timeline events provided.' });
+
+    const groq = new OpenAI({ 
+      apiKey: process.env.GROQ_API_KEY, 
+      baseURL: 'https://api.groq.com/openai/v1',
+      timeout: 45000 // 45 seconds timeout for narrative generation
+    });
+
+    const timelineText = mergedTimeline.map((ev, i) => {
+      const tag = ev.isConflict ? '[CONFLICT]' : ev.isPlaced ? '[PLACED-UNVERIFIED]' : '[ANCHORED]';
+      return `${i + 1}. ${tag} Date: ${ev.date} — ${ev.event || ev.desc}`;
+    }).join('\n');
+
+    const gapText = unplacedFloating.length > 0 ? '\n\nUNANCHORED EVENTS:\n' + unplacedFloating.map((ev, i) => `GAP ${i + 1}: ${ev.event || ev.desc}`).join('\n') : '';
+    const userMsg = `Case: ${clientName || 'Unknown Subject'}\nBASE LAYER CONTRAINTS:\n${JSON.stringify(baseLayer || {}, null, 1)}\n\nMERGED TIMELINE:\n${timelineText}${gapText}\n\nWrite the full legal narrative now.`;
+
+    const NARRATIVE_SYSTEM = `You are a senior legal writer. Write a flowing, first-person-adjacent legal narrative that tells the full story of the case.
+RULES:
+1. Write in a formal, empathetic legal prose style.
+2. Connect events into paragraphs. Do not hallucinate or infer new facts.
+3. Where an event is marked [UNANCHORED] or [PLACED-UNVERIFIED], note it with: "(The exact timing of the following is unconfirmed)"
+4. Where marked [CONFLICT], note: "(Conflicting accounts exist regarding the following)"
+5. Where there is a [GAP] section, mention the record is silent on this period.
+6. Begin the narrative with: "STATEMENT OF FACTS"
+7. End with: "The foregoing constitutes the complete factual record as reconstructed from available evidence."
+Return ONLY the narrative text. Do not use <think> tags or json.`;
+
+    const completion = await groq.chat.completions.create({
+      model: GROQ_MODEL,
+      temperature: 0.3,
+      messages: [{ role: 'system', content: NARRATIVE_SYSTEM }, { role: 'user', content: userMsg }],
+    });
+    
+    let content = completion.choices[0].message.content;
+    content = content.replace(/<think>[\s\S]*?<\/think>/g, '').trim();
+
+    return res.json({ narrative: content, truncated: completion.choices[0].finish_reason === 'length' });
+  } catch (err) {
+    console.error('Narrative error:', err);
+    return res.status(500).json({ error: 'Narrative generation failed.', details: err.message });
+  }
+});
+
+// POST /fact-check
+// Runs a grounded search query via Gemini, falling back to Groq/Llama if Gemini fails or is unconfigured.
+router.post('/fact-check', async (req, res) => {
+  try {
+    const caseId = decodeURIComponent(req.params.caseId);
+    const caseData = await Case.findOne({ caseId });
+    if (!caseData) return res.status(404).json({ error: 'Case not found' });
+
+    const { query } = req.body;
+    if (!query || !query.trim()) {
+      return res.status(400).json({ error: 'Query is required.' });
+    }
+
+    const geminiKey = process.env.GEMINI_API_KEY;
+    if (geminiKey && geminiKey !== 'YOUR_GEMINI_API_KEY_HERE' && !geminiKey.includes('leaked') && geminiKey.trim() !== '') {
+      try {
+        console.log('[FACT-CHECK] Invoking Gemini Search Grounding for query:', query);
+        const genAI = new GoogleGenerativeAI(geminiKey);
+        const model = genAI.getGenerativeModel({
+          model: 'gemini-2.0-flash',
+          tools: [{ googleSearch: {} }]
+        });
+
+        const result = await model.generateContent({
+          contents: [{ role: 'user', parts: [{ text: query }] }]
+        });
+        const response = await result.response;
+        const responseText = response.text();
+        const candidate = response.candidates && response.candidates[0];
+        const groundingMetadata = candidate?.groundingMetadata;
+
+        const sources = groundingMetadata?.groundingChunks?.map(chunk => ({
+          title: chunk.web?.title || chunk.web?.uri || 'Source',
+          uri: chunk.web?.uri || ''
+        })).filter(s => s.uri) || [];
+
+        const queries = groundingMetadata?.webSearchQueries || [];
+
+        return res.json({
+          answer: responseText,
+          sources,
+          queries,
+          provider: 'Gemini (Search Grounded)'
+        });
+      } catch (geminiErr) {
+        console.error('[FACT-CHECK] Gemini API failed, falling back to Groq:', geminiErr);
+        // Continue to Groq fallback
+      }
+    }
+
+    // Groq Fallback
+    console.log('[FACT-CHECK] Falling back to Groq/Llama for query:', query);
+    if (!process.env.GROQ_API_KEY) {
+      return res.status(500).json({ error: 'Both GEMINI_API_KEY and GROQ_API_KEY are missing.' });
+    }
+
+    const groq = new OpenAI({
+      apiKey: process.env.GROQ_API_KEY,
+      baseURL: 'https://api.groq.com/openai/v1',
+      timeout: 30000
+    });
+
+    const completion = await groq.chat.completions.create({
+      model: GROQ_MODEL,
+      temperature: 0.2,
+      messages: [
+        {
+          role: 'system',
+          content: 'You are a forensic legal AI assistant. Answer the user\'s query factually and concisely based on your pre-trained knowledge. Note that real-time search/weather verification is currently offline.'
+        },
+        {
+          role: 'user',
+          content: query
+        }
+      ]
+    });
+
+    const answer = completion.choices[0].message.content.replace(/<think>[\s\S]*?<\/think>/g, '').trim();
+    return res.json({
+      answer,
+      sources: [],
+      queries: [],
+      provider: 'Groq (Search Offline Fallback)',
+      warning: 'Real-time Google Search grounding is offline. Answers are based on static model knowledge. To restore real-time search, please provide a valid GEMINI_API_KEY in the backend env file.'
+    });
+
+  } catch (err) {
+    console.error('[FACT-CHECK] Unhandled error during fact checking:', err);
+    return res.status(500).json({ error: 'Fact checking failed.', details: err.message });
+  }
+});
+
+module.exports = router;

@@ -19,6 +19,9 @@ const port = process.env.PORT || 5001;
 app.use(cors());
 app.use(express.json());
 
+// Tenancy middleware
+app.use(require('./middleware/tenancy'));
+
 // MongoDB connection
 mongoose.connect(process.env.MONGODB_URI)
   .then(() => {
@@ -32,6 +35,8 @@ mongoose.connect(process.env.MONGODB_URI)
 // Routes
 app.use('/api/cases', require('./routes/cases'));
 app.use('/api/cases/:caseId/sessions', require('./routes/sessions'));
+app.use('/api/cases/:caseId/entities', require('./routes/entities'));
+app.use('/api/cases/:caseId/theories', require('./routes/theories'));
 app.use('/api/cases/:caseId/stitch',   require('./routes/stitch'));
 app.use('/api/cases/:caseId/uploads', require('./routes/uploads'));
 app.use('/api/cases/:caseId/share',    require('./routes/sharing'));

@@ -78,6 +78,46 @@ export default function Chronology() {
   const [middleTab,  setMiddleTab]  = useState('puzzle');
   const [isSharePanelOpen, setIsSharePanelOpen] = useState(false);
 
+  const [rightTab, setRightTab] = useState('trace');
+  const [locations, setLocations] = useState([]);
+  const [newLocName, setNewLocName] = useState('');
+  const [newLocAddr, setNewLocAddr] = useState('');
+  const [isAddingLoc, setIsAddingLoc] = useState(false);
+
+  const saveLocations = async (nextLocations) => {
+    try {
+      const res = await apiClient.put(`/api/cases/${encodeURIComponent(id)}/locations`, {
+        locations: nextLocations
+      });
+      setLocations(res.data.locations || []);
+      const cached = sessionStorage.getItem(`prama_stitch_${id}`);
+      if (cached) {
+        const parsed = JSON.parse(cached);
+        if (!parsed.meta) parsed.meta = {};
+        parsed.meta.locations = res.data.locations || [];
+        sessionStorage.setItem(`prama_stitch_${id}`, JSON.stringify(parsed));
+      }
+    } catch (e) {
+      console.error('Failed to save locations:', e);
+      alert('Failed to save locations: ' + (e.response?.data?.error || e.message));
+    }
+  };
+
+  const handleAddLocation = async (e) => {
+    e.preventDefault();
+    if (!newLocName.trim() || !newLocAddr.trim()) return;
+    const next = [...locations, { name: newLocName.trim(), address: newLocAddr.trim() }];
+    await saveLocations(next);
+    setNewLocName('');
+    setNewLocAddr('');
+    setIsAddingLoc(false);
+  };
+
+  const handleDeleteLocation = async (indexToDelete) => {
+    const next = locations.filter((_, idx) => idx !== indexToDelete);
+    await saveLocations(next);
+  };
+
   const allMedia = useMemo(() => {
     const arr = [];
     Object.values(depositMap).forEach(d => {
@@ -123,6 +163,7 @@ export default function Chronology() {
     setDepositMap(data.deposits || {});
     setMeta(data.meta || {});
     setAlerts(data.forensicAlerts || []);
+    setLocations(data.meta?.locations || []);
     const evs = (data.timeline || []).map((ev, i) => ({ ...ev, id: i, desc: ev.event }));
     setTimeline(evs);
     const saved = data.meta?.placements || [];
@@ -258,6 +299,16 @@ export default function Chronology() {
                 className="text-[11px] px-3 py-1 rounded text-muted hover:text-slate font-medium transition-colors">
                 {t('narrative_tab', 'Narrative')}
               </button>
+              <button
+                onClick={() => navigate(`/case/${encodeURIComponent(id)}/entities`)}
+                className="text-[11px] px-3 py-1 rounded text-muted hover:text-slate font-medium transition-colors">
+                Entities & Mindmap
+              </button>
+              <button
+                onClick={() => navigate(`/case/${encodeURIComponent(id)}/fact-check`)}
+                className="text-[11px] px-3 py-1 rounded text-muted hover:text-slate font-medium transition-colors">
+                Fact Checker
+              </button>
             </div>
             {saving && <span className="text-[10px] text-muted italic">{t('saving', 'Saving…')}</span>}
           </div>
@@ -273,6 +324,9 @@ export default function Chronology() {
             </button>
             <button className="btn-primary" onClick={() => navigate(`/case/${encodeURIComponent(id)}/session`)}>
               {t('add_deposit', '+ Add Deposit')}
+            </button>
+            <button className="btn-primary" style={{ backgroundColor: '#B45309' }} onClick={() => navigate(`/case/${encodeURIComponent(id)}/whiteboard`)}>
+              Open Whiteboard
             </button>
             <button className="btn-ghost" onClick={() => setIsSharePanelOpen(true)}>
               {t('share_case', '🔗 Share')}
@@ -569,107 +623,193 @@ export default function Chronology() {
         </div>
       </div>
 
-          {/* ─── RIGHT: Source Trace ──────────────────────── */}
+          {/* ─── RIGHT: Source Trace & Key Locations ──────────────────────── */}
           <div className="w-[265px] flex flex-col shrink-0 hidden lg:flex bg-card-bg border-l border-border">
-            <div className="px-4 py-3 border-b border-border bg-card-bg/80 backdrop-blur-sm shrink-0">
-              <p className="text-[9px] text-muted uppercase font-bold tracking-widest mb-0.5">Source Trace</p>
-              <p className="text-[15px] font-bold text-slate flex items-center gap-1.5">
-                {activeEv ? 'Memory Deposits' : <><ShieldCheck size={16} className="text-muted"/> Case Forensics</>}
-              </p>
+            <div className="px-3 py-2 border-b border-border bg-card-bg/80 backdrop-blur-sm shrink-0 flex gap-2">
+              <button
+                onClick={() => setRightTab('trace')}
+                className={`text-[10px] font-bold uppercase tracking-wider py-1 px-3 rounded-md transition-colors ${
+                  rightTab === 'trace' ? 'bg-[#5F9EA0] text-white' : 'text-slate hover:bg-slate-100'
+                }`}>
+                Forensics
+              </button>
+              <button
+                onClick={() => setRightTab('locations')}
+                className={`text-[10px] font-bold uppercase tracking-wider py-1 px-3 rounded-md transition-colors ${
+                  rightTab === 'locations' ? 'bg-[#5F9EA0] text-white' : 'text-slate hover:bg-slate-100'
+                }`}>
+                Locations ({locations.length})
+              </button>
             </div>
 
-            <div className="flex-1 overflow-y-auto p-4 space-y-3">
-              {/* Forensic alerts when no event selected */}
-              {!activeEv && alerts.length > 0 && (
-                <div>
-                  <p className="text-[9px] text-muted font-bold uppercase tracking-widest mb-2">
-                    Forensic Alerts ({alerts.length})
-                  </p>
-                  {alerts.map((a, i) => (
-                    <div key={i} className="bg-red-50 border border-red-100 rounded-lg p-3 mb-2">
-                      <p className="text-[9px] text-red-500 font-bold uppercase tracking-wider mb-1">{a.type}</p>
-                      <p className="text-[11px] text-red-800 leading-relaxed">{a.description}</p>
-                    </div>
-                  ))}
-                </div>
-              )}
-
-              {!activeEv && (
-                <div className="text-[11px] text-muted text-center py-10 border border-dashed border-border rounded-xl opacity-60">
-                  Click any event to trace its source deposits
-                </div>
-              )}
-
-              {activeEv && (
+            <div className="flex-1 overflow-y-auto p-4 space-y-3 custom-scrollbar">
+              {rightTab === 'trace' ? (
                 <>
-                  <div className="rounded-lg bg-blue-50 border border-blue-100 p-3">
-                    <p className="text-[12px] font-semibold text-slate leading-snug mb-1">
-                      {activeEv.desc}
-                    </p>
-                    <span className="font-mono text-[10px] text-muted">{fmtDate(activeEv.date)}</span>
-                  </div>
-
-                  {linkedDeps.length === 0
-                    ? <div className="text-[11px] text-muted text-center py-6 bg-slate-50 rounded-lg border border-dashed border-slate-200">No exact source match</div>
-                    : linkedDeps.map((dep, i) => {
-                        const c = SENSORY[dep.tag] || SENSORY.General;
-                        // collect images from this deposit
-                        const images = (dep.attachments || []).filter(a => a.mimeType?.startsWith('image/'));
-                        const docs   = (dep.attachments || []).filter(a => !a.mimeType?.startsWith('image/'));
-                        return (
-                          <div key={i} className="rounded-lg border overflow-hidden" style={{ borderColor: c.border }}>
-                            {/* Images first — prominent */}
-                            {images.length > 0 && (
-                              <div className="grid gap-0.5" style={{ gridTemplateColumns: images.length === 1 ? '1fr' : '1fr 1fr' }}>
-                                {images.map((img, j) => (
-                                  <a key={j} href={img.url} target="_blank" rel="noopener noreferrer">
-                                    <img src={img.url} alt={img.originalName}
-                                         className="w-full object-cover hover:opacity-90 transition"
-                                         style={{ maxHeight: images.length === 1 ? 140 : 80 }}/>
-                                  </a>
-                                ))}
-                              </div>
-                            )}
-                            <div className="p-3" style={{ backgroundColor: c.bg }}>
-                              <div className="flex items-center justify-between mb-2">
-                                <div className="flex items-center gap-1.5">
-                                  <span className="w-2 h-2 rounded-full" style={{ backgroundColor: c.dot }}/>
-                                  <span className="text-[9px] font-bold uppercase tracking-wider" style={{ color: c.text }}>{dep.tag}</span>
-                                  <span className="text-[9px] text-muted">· S{dep.session}</span>
-                                </div>
-                                {dep.timestamp && (
-                                  <span className="font-mono text-[9px] opacity-60" style={{ color: c.text }}>
-                                    {new Date(dep.timestamp).toLocaleDateString('en-GB', { day:'2-digit', month:'short' })}
-                                  </span>
-                                )}
-                              </div>
-                              <p className="text-[12px] text-slate leading-relaxed font-medium">
-                                "{dep.text}"
-                              </p>
-                              {/* Non-image attachments */}
-                              {docs.length > 0 && (
-                                <div className="flex flex-wrap gap-1 mt-2">
-                                  {docs.map((d, j) => (
-                                    <a key={j} href={d.url} target="_blank" rel="noopener noreferrer"
-                                       className="text-[9px] text-blue-600 underline">📄 {d.originalName}</a>
-                                  ))}
-                                </div>
-                              )}
-                            </div>
-                          </div>
-                        );
-                      })
-                  }
-
-                  {activeEv.isConflict && activeEv.conflictDetails && (
-                    <div className="bg-red-50 rounded-lg p-3 border border-red-200">
-                      <p className="text-[9px] text-red-600 font-bold uppercase tracking-wider mb-1">⚠ Conflict Analysis</p>
-                      <p className="text-[11px] text-red-800 leading-relaxed">
-                        {typeof activeEv.conflictDetails === 'object' ? activeEv.conflictDetails.conflictingEvent : activeEv.conflictDetails}
+                  {/* Forensic alerts when no event selected */}
+                  {!activeEv && alerts.length > 0 && (
+                    <div>
+                      <p className="text-[9px] text-muted font-bold uppercase tracking-widest mb-2">
+                        Forensic Alerts ({alerts.length})
                       </p>
+                      {alerts.map((a, i) => (
+                        <div key={i} className="bg-red-50 border border-red-100 rounded-lg p-3 mb-2">
+                          <p className="text-[9px] text-red-500 font-bold uppercase tracking-wider mb-1">{a.type}</p>
+                          <p className="text-[11px] text-red-800 leading-relaxed">{a.description}</p>
+                        </div>
+                      ))}
                     </div>
                   )}
+
+                  {!activeEv && (
+                    <div className="text-[11px] text-muted text-center py-10 border border-dashed border-border rounded-xl opacity-60">
+                      Click any event to trace its source deposits
+                    </div>
+                  )}
+
+                  {activeEv && (
+                    <>
+                      <div className="rounded-lg bg-blue-50 border border-blue-100 p-3">
+                        <p className="text-[12px] font-semibold text-slate leading-snug mb-1">
+                          {activeEv.desc}
+                        </p>
+                        <span className="font-mono text-[10px] text-muted">{fmtDate(activeEv.date)}</span>
+                      </div>
+
+                      {linkedDeps.length === 0
+                        ? <div className="text-[11px] text-muted text-center py-6 bg-slate-50 rounded-lg border border-dashed border-slate-200">No exact source match</div>
+                        : linkedDeps.map((dep, i) => {
+                            const c = SENSORY[dep.tag] || SENSORY.General;
+                            // collect images from this deposit
+                            const images = (dep.attachments || []).filter(a => a.mimeType?.startsWith('image/'));
+                            const docs   = (dep.attachments || []).filter(a => !a.mimeType?.startsWith('image/'));
+                            return (
+                              <div key={i} className="rounded-lg border overflow-hidden" style={{ borderColor: c.border }}>
+                                {/* Images first — prominent */}
+                                {images.length > 0 && (
+                                  <div className="grid gap-0.5" style={{ gridTemplateColumns: images.length === 1 ? '1fr' : '1fr 1fr' }}>
+                                    {images.map((img, j) => (
+                                      <a key={j} href={img.url} target="_blank" rel="noopener noreferrer">
+                                        <img src={img.url} alt={img.originalName}
+                                             className="w-full object-cover hover:opacity-90 transition"
+                                             style={{ maxHeight: images.length === 1 ? 140 : 80 }}/>
+                                      </a>
+                                    ))}
+                                  </div>
+                                )}
+                                <div className="p-3" style={{ backgroundColor: c.bg }}>
+                                  <div className="flex items-center justify-between mb-2">
+                                    <div className="flex items-center gap-1.5">
+                                      <span className="w-2 h-2 rounded-full" style={{ backgroundColor: c.dot }}/>
+                                      <span className="text-[9px] font-bold uppercase tracking-wider" style={{ color: c.text }}>{dep.tag}</span>
+                                      <span className="text-[9px] text-muted">· S{dep.session}</span>
+                                    </div>
+                                    {dep.timestamp && (
+                                      <span className="font-mono text-[9px] opacity-60" style={{ color: c.text }}>
+                                        {new Date(dep.timestamp).toLocaleDateString('en-GB', { day:'2-digit', month:'short' })}
+                                      </span>
+                                    )}
+                                  </div>
+                                  <p className="text-[12px] text-slate leading-relaxed font-medium">
+                                    "{dep.text}"
+                                  </p>
+                                  {/* Non-image attachments */}
+                                  {docs.length > 0 && (
+                                    <div className="flex flex-wrap gap-1 mt-2">
+                                      {docs.map((d, j) => (
+                                        <a key={j} href={d.url} target="_blank" rel="noopener noreferrer"
+                                           className="text-[9px] text-blue-600 underline">📄 {d.originalName}</a>
+                                      ))}
+                                    </div>
+                                  )}
+                                </div>
+                              </div>
+                            );
+                          })
+                      }
+
+                      {activeEv.isConflict && activeEv.conflictDetails && (
+                        <div className="bg-red-50 rounded-lg p-3 border border-red-200">
+                          <p className="text-[9px] text-red-600 font-bold uppercase tracking-wider mb-1">⚠ Conflict Analysis</p>
+                          <p className="text-[11px] text-red-800 leading-relaxed">
+                            {typeof activeEv.conflictDetails === 'object' ? activeEv.conflictDetails.conflictingEvent : activeEv.conflictDetails}
+                          </p>
+                        </div>
+                      )}
+                    </>
+                  )}
                 </>
+              ) : (
+                <div className="space-y-4">
+                  <div className="flex justify-between items-center">
+                    <span className="text-[10px] text-muted font-bold uppercase tracking-wider">Locations Registry</span>
+                    <button
+                      onClick={() => setIsAddingLoc(!isAddingLoc)}
+                      className="text-[10px] font-bold text-blue-600 hover:text-blue-800 uppercase tracking-wider">
+                      {isAddingLoc ? 'Cancel' : '+ Add Location'}
+                    </button>
+                  </div>
+
+                  {isAddingLoc && (
+                    <form onSubmit={handleAddLocation} className="bg-white p-3 rounded-lg border border-border space-y-2.5 shadow-sm">
+                      <div>
+                        <label className="block text-[10px] font-bold text-slate uppercase tracking-wide mb-1">Shorthand Name</label>
+                        <input
+                          type="text"
+                          required
+                          value={newLocName}
+                          onChange={(e) => setNewLocName(e.target.value)}
+                          placeholder="e.g. My House"
+                          className="w-full text-xs p-2 border border-border rounded-md focus:border-[#5F9EA0] outline-none"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[10px] font-bold text-slate uppercase tracking-wide mb-1">Physical Address</label>
+                        <input
+                          type="text"
+                          required
+                          value={newLocAddr}
+                          onChange={(e) => setNewLocAddr(e.target.value)}
+                          placeholder="e.g. 123 Kochi Road"
+                          className="w-full text-xs p-2 border border-border rounded-md focus:border-[#5F9EA0] outline-none"
+                        />
+                      </div>
+                      <button
+                        type="submit"
+                        className="w-full bg-[#5F9EA0] hover:bg-[#4f8e90] text-white font-semibold text-[10px] uppercase py-2 rounded-md transition-colors">
+                        Save Location
+                      </button>
+                    </form>
+                  )}
+
+                  {locations.length === 0 ? (
+                    <div className="text-[11px] text-muted text-center py-8 border border-dashed border-border rounded-xl opacity-60">
+                      No custom locations registered.
+                    </div>
+                  ) : (
+                    <div className="space-y-2">
+                      {locations.map((loc, idx) => (
+                        <div key={idx} className="flex justify-between items-start bg-white p-2.5 rounded-lg border border-border group hover:border-[#cbd5e1] transition-colors">
+                          <div className="min-w-0 pr-2">
+                            <p className="text-xs font-bold text-[#1E293B] truncate">{loc.name}</p>
+                            <p className="text-[11px] text-[#64748B] leading-snug break-words mt-0.5">{loc.address}</p>
+                          </div>
+                          <button
+                            onClick={() => handleDeleteLocation(idx)}
+                            className="text-[#64748B] hover:text-red-600 p-1 rounded hover:bg-slate-50 transition-colors opacity-0 group-hover:opacity-100 focus:opacity-100 shrink-0"
+                            title="Delete location">
+                            <svg className="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" />
+                            </svg>
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  <div className="bg-blue-50 border border-blue-100 rounded-lg p-3 text-[11px] text-blue-800 leading-relaxed">
+                    💡 <strong>Tip:</strong> Spatial names added here will be resolved in the event summaries when you next run <strong>Re-synthesise</strong>.
+                  </div>
+                </div>
               )}
             </div>
 
