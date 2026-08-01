@@ -1,0 +1,51 @@
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=Outfit:wght@300;400;500;600;700;800&display=swap');
+
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  :root {
+    --cream: #F9F8F6;
+    --slate: #2C2B2A;
+    --primary: #7A8B7D;
+    --primary-light: #F0EEE9;
+    --primary-dark: #68776B;
+    --conflict: #D97706;
+    --border: #E6E2D8;
+    --card-bg: #FCFBF9;
+    --muted: #847E76;
+  }
+
+  /* Global Scrollbar Hiding */
+  ::-webkit-scrollbar {
+    display: none;
+  }
+  * {
+    -ms-overflow-style: none;  /* IE and Edge */
+    scrollbar-width: none;  /* Firefox */
+  }
+
+  .custom-scrollbar::-webkit-scrollbar {
+    display: none;
+  }
+
+  body {
+    @apply bg-cream text-slate font-sans antialiased;
+  }
+}
+
+@keyframes slideUp {
+  from {
+    opacity: 0;
+    transform: translateY(12px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.animate-slideUp {
+  animation: slideUp 0.3s ease-out both;
+}
